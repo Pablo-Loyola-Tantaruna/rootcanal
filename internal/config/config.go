@@ -240,6 +240,12 @@ func applyHostDefaults(cfg *Config) {
 		if h.IdleTimeout == 0 {
 			h.IdleTimeout = cfg.Limits.DefaultIdleTimeout
 		}
+		if h.Term == "" {
+			h.Term = cfg.Limits.DefaultTerm
+		}
+		if h.CleanOutput == nil {
+			h.CleanOutput = cfg.Limits.DefaultCleanOutput
+		}
 		cfg.Hosts[name] = h
 	}
 }

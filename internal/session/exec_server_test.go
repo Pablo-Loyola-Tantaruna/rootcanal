@@ -47,7 +47,6 @@ func newLiveExecManagerWithOptions(t *testing.T, opts execServerOptions) Manager
 		Limits: config.Limits{
 			MaxSessionsTotal:     32,
 			MaxSessionsPerHost:   4,
-			DefaultIdleTimeout:   15 * time.Minute,
 			MaxSessionAge:        4 * time.Hour,
 			OutputBufferBytes:    4096,
 			DefaultSendTimeoutMs: 2000,
@@ -62,6 +61,8 @@ func newLiveExecManagerWithOptions(t *testing.T, opts execServerOptions) Manager
 				User:       "u",
 				KnownHosts: khPath,
 				Auth:       config.Auth{Type: "password", PasswordEnv: envVar},
+				// Resolved session setting, as after config.Load.
+				IdleTimeout: 15 * time.Minute,
 			},
 		},
 	}
@@ -91,6 +92,7 @@ func newLiveExecManagerWithOptions(t *testing.T, opts execServerOptions) Manager
 // "env" requests to force sess.Setenv to return an error).
 type execServerOptions struct {
 	rejectEnv bool
+	shell     string // binary started for "shell" requests; "" means sh
 }
 
 func startExecSSHServerWithOptions(t *testing.T, opts execServerOptions) (addr, knownHostsPath string) {
@@ -210,7 +212,11 @@ func handleExecSession(ch ssh.Channel, requests <-chan *ssh.Request, opts execSe
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
-			runProcess(ch, exec.Command("sh"), env)
+			shell := opts.shell
+			if shell == "" {
+				shell = "sh"
+			}
+			runProcess(ch, exec.Command(shell), env)
 			return
 		case "exec":
 			cmdStr, ok := decodeExecPayload(req.Payload)

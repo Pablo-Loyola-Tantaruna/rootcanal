@@ -28,6 +28,7 @@ type fakeSession struct {
 	shellErr  error
 	ptyErr    error
 	stdinErr  error
+	ptyTerm   string // TERM value received by RequestPty
 }
 
 func newFakeSession() *fakeSession {
@@ -46,7 +47,8 @@ func (f *fakeSession) StdinPipe() (io.WriteCloser, error) {
 	return &fakeStdin{ch: f.stdinCh}, nil
 }
 
-func (f *fakeSession) RequestPty(_ string, _, _ int, _ ssh.TerminalModes) error {
+func (f *fakeSession) RequestPty(term string, _, _ int, _ ssh.TerminalModes) error {
+	f.ptyTerm = term
 	return f.ptyErr
 }
 
@@ -70,7 +72,7 @@ func (f *fakeSession) Shell() error {
 					}
 					continue
 				}
-				// Exit marker: "<user_cmd>; printf '\nRC_EXIT_<nonce>_%d\n' $?\n"
+				// Exit marker: "eval '<user_cmd>'; printf '\nRC_EXIT_<nonce>_%d\n' $?\n"
 				// Respond with exit code 0.
 				if _, after, ok := bytes.Cut(input, []byte("RC_EXIT_")); ok {
 					// nonce ends at "_%d" (the printf format spec in the wire command)
@@ -140,23 +142,24 @@ func errFactory(err error) newSessionFn {
 
 func minCfg() *config.Config {
 	t := true
+	// Hosts carry resolved session settings, as after config.Load.
 	return &config.Config{
 		Limits: config.Limits{
 			MaxSessionsTotal:     32,
 			MaxSessionsPerHost:   4,
-			DefaultIdleTimeout:   15 * time.Minute,
 			MaxSessionAge:        4 * time.Hour,
 			OutputBufferBytes:    4096,
 			DefaultSendTimeoutMs: 2000,
 			MaxSendTimeoutMs:     30000,
-			DefaultTerm:          "dumb",
-			DefaultCleanOutput:   &t,
 			RunOnceMaxBytes:      1 << 20,
 			RunOnceMaxTimeoutMs:  60000,
 			MaxRunOnceConcurrent: 16,
 		},
 		Hosts: map[string]config.Host{
-			"h": {Address: "h:22", User: "u", KnownHosts: "system", Auth: config.Auth{Type: "agent"}},
+			"h": {
+				Address: "h:22", User: "u", KnownHosts: "system", Auth: config.Auth{Type: "agent"},
+				IdleTimeout: 15 * time.Minute, Term: "dumb", CleanOutput: &t,
+			},
 		},
 	}
 }
@@ -541,7 +544,8 @@ func TestManager_Shutdown_ClosedReason(t *testing.T) {
 func TestManager_GC_IdleSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := minCfg()
-		cfg.Limits.DefaultIdleTimeout = 1 * time.Minute
+		const idleTimeout = 1 * time.Minute
+		setHost(cfg, func(h *config.Host) { h.IdleTimeout = idleTimeout })
 		cfg.Limits.MaxSessionAge = 4 * time.Hour
 
 		fs := newFakeSession()
@@ -554,7 +558,7 @@ func TestManager_GC_IdleSession(t *testing.T) {
 
 		// Advance fake time past the idle timeout — synctest ticks time forward
 		// when all goroutines in the bubble are durably blocked.
-		time.Sleep(cfg.Limits.DefaultIdleTimeout + time.Second)
+		time.Sleep(idleTimeout + time.Second)
 		synctest.Wait()
 
 		for _, s := range m.List() {
@@ -571,7 +575,8 @@ func TestManager_GC_IdleSession(t *testing.T) {
 func TestManager_GC_IdleSession_ClosedReason(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := minCfg()
-		cfg.Limits.DefaultIdleTimeout = 1 * time.Minute
+		const idleTimeout = 1 * time.Minute
+		setHost(cfg, func(h *config.Host) { h.IdleTimeout = idleTimeout })
 		cfg.Limits.MaxSessionAge = 4 * time.Hour
 
 		fs := newFakeSession()
@@ -585,7 +590,7 @@ func TestManager_GC_IdleSession_ClosedReason(t *testing.T) {
 		s := m.sessions[id]
 		m.mu.RUnlock()
 
-		time.Sleep(cfg.Limits.DefaultIdleTimeout + time.Second)
+		time.Sleep(idleTimeout + time.Second)
 		synctest.Wait()
 
 		s.mu.Lock()
@@ -600,11 +605,11 @@ func TestManager_GC_IdleSession_ClosedReason(t *testing.T) {
 
 // TestManager_GC_MaxAgeSession_ClosedReason exercises the max_age branch of
 // gcTick's reason assignment: a short MaxSessionAge with a long
-// DefaultIdleTimeout ensures eviction happens on age, not idleness.
+// idle timeout ensures eviction happens on age, not idleness.
 func TestManager_GC_MaxAgeSession_ClosedReason(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := minCfg()
-		cfg.Limits.DefaultIdleTimeout = 1 * time.Hour
+		setHost(cfg, func(h *config.Host) { h.IdleTimeout = 1 * time.Hour })
 		cfg.Limits.MaxSessionAge = 30 * time.Second
 
 		fs := newFakeSession()
@@ -634,12 +639,12 @@ func TestManager_GC_MaxAgeSession_ClosedReason(t *testing.T) {
 func TestSession_IsExpired_MaxAgeBoundary(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Now()
-		s := &session{openedAt: now.Add(-4 * time.Hour), lastUsedAt: now}
+		s := &session{openedAt: now.Add(-4 * time.Hour), lastUsedAt: now, idleTimeout: time.Hour}
 
 		// No wall-clock time passes between the two time.Now() calls inside
 		// isExpired within a synctest bubble, so now.Sub(openedAt) == maxAge
 		// exactly — this pins the inclusive ">=" boundary.
-		if !s.isExpired(time.Hour, 4*time.Hour) {
+		if !s.isExpired(4 * time.Hour) {
 			t.Error("session exactly at MaxSessionAge should be expired")
 		}
 	})
@@ -771,12 +776,12 @@ func TestNewManager_Wiring(t *testing.T) {
 	cfg := &config.Config{
 		Limits: config.Limits{
 			MaxSessionsTotal: 32, MaxSessionsPerHost: 4,
-			DefaultIdleTimeout: 15 * time.Minute, MaxSessionAge: 4 * time.Hour,
+			MaxSessionAge:     4 * time.Hour,
 			OutputBufferBytes: 4096, DefaultSendTimeoutMs: 2000, MaxSendTimeoutMs: 30000,
 			DialTimeout: 200 * time.Millisecond,
 		},
 		Hosts: map[string]config.Host{
-			"h": {Address: "127.0.0.1:1", User: "u", KnownHosts: "system",
+			"h": {Address: "127.0.0.1:1", User: "u", KnownHosts: "system", IdleTimeout: 15 * time.Minute,
 				Auth: config.Auth{Type: "password", PasswordEnv: "TEST_NM_WIRING_PASS"}},
 		},
 	}
@@ -1722,12 +1727,12 @@ func TestManager_Detach_UnknownHost(t *testing.T) {
 	cfg := &config.Config{
 		Limits: config.Limits{
 			MaxSessionsTotal: 32, MaxSessionsPerHost: 4,
-			DefaultIdleTimeout: 15 * time.Minute, MaxSessionAge: 4 * time.Hour,
+			MaxSessionAge:     4 * time.Hour,
 			OutputBufferBytes: 4096, DefaultSendTimeoutMs: 2000, MaxSendTimeoutMs: 30000,
 			DialTimeout: 100 * time.Millisecond,
 		},
 		Hosts: map[string]config.Host{
-			"h": {Address: "127.0.0.1:1", User: "u", KnownHosts: "system",
+			"h": {Address: "127.0.0.1:1", User: "u", KnownHosts: "system", IdleTimeout: 15 * time.Minute,
 				Auth: config.Auth{Type: "password", PasswordEnv: "TEST_DETACH_PASS"}},
 		},
 	}
